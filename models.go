@@ -226,7 +226,9 @@ type Leg struct {
 	CustomData interface{} `json:"custom_data,omitempty"`
 	// The ingress audio filter chain that actually runs for this leg, after applying the server default and dropping any filter whose backing resource is unavailable. Absent when no processing is applied. Compare with the `filters` sent at creation to see what was dropped.
 	Filters []FilterSpec `json:"filters,omitempty"`
-	client  *Client
+	// SIP Call-ID of the leg's INVITE, present on SIP, inbound SIPREC and WhatsApp legs. On the SIP and WhatsApp legs VoiceBlender dials it equals `id`.
+	SIPCallID string `json:"sip_call_id,omitempty"`
+	client    *Client
 }
 
 // Room is a room.
