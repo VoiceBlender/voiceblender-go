@@ -135,7 +135,7 @@ type CreateLegRequest struct {
 	// On-the-wire PCM sample encoding for websocket legs. v1 only supports `s16le`.
 	SampleFormat string `json:"sample_format,omitempty"`
 	// LiveKit room join parameters (only used when type=livekit_room).
-	Livekit interface{} `json:"livekit,omitempty"`
+	Livekit *LiveKitParams `json:"livekit,omitempty"`
 }
 
 // CreateRoomBridgeRequest is a create room bridge request.
@@ -173,9 +173,9 @@ type CreateTrunkRequest struct {
 	// SDES-SRTP policy for calls through this trunk, in both directions: outbound calls placed through it (by trunk_id or by from) and inbound calls it claims. Takes the SIP_SRTP values and replaces SIP_SRTP for those calls, stricter or looser: required makes every call through the trunk SRTP, disabled keeps it plain RTP even when SIP_SRTP is required. Omit to follow SIP_SRTP. Inbound calls are claimed by source address, which can be forged over UDP; a trunk that relaxes the server policy should use TLS.
 	Srtp string `json:"srtp,omitempty"`
 	// Required when type == "sip_register". Configures the outbound REGISTER (registrar URI, AOR, digest credentials, expiry).
-	SIPRegister interface{} `json:"sip_register,omitempty"`
+	SIPRegister *SIPRegisterTrunkSpec `json:"sip_register,omitempty"`
 	// Required when type == "ip_ip". Configures static peering with a fixed upstream (peer URI, optional digest credentials, inbound source addresses, OPTIONS health check).
-	IpIp interface{} `json:"ip_ip,omitempty"`
+	IpIp *IPIPTrunkSpec `json:"ip_ip,omitempty"`
 }
 
 // DTMFRequest is a DTMF request.
@@ -638,7 +638,7 @@ type LiveKitParams struct {
 	// Display name for the participant; surfaces in LK Room UIs.
 	ParticipantName string `json:"participant_name,omitempty"`
 	// LiveKit grant flags. Nil pointers default to publish=true, subscribe=true, data=false, admin=false.
-	Permissions interface{} `json:"permissions,omitempty"`
+	Permissions *LiveKitPermissions `json:"permissions,omitempty"`
 	// Go duration string (e.g. "30m", "6h"). Used only when minting. Defaults to LIVEKIT_DEFAULT_TOKEN_TTL (6h).
 	TokenTtl string `json:"token_ttl,omitempty"`
 	// Override LIVEKIT_OPUS_BITRATE for this leg. 6000..510000.
@@ -827,15 +827,15 @@ type STTWord struct {
 
 // TrunkView is a trunk view.
 type TrunkView struct {
-	ID          string      `json:"id"`
-	Type        string      `json:"type"`
-	AppID       string      `json:"app_id,omitempty"`
-	Status      string      `json:"status"`
-	LastError   string      `json:"last_error,omitempty"`
-	Srtp        string      `json:"srtp,omitempty"`
-	CreatedAt   string      `json:"created_at"`
-	SIPRegister interface{} `json:"sip_register,omitempty"`
-	IpIp        interface{} `json:"ip_ip,omitempty"`
+	ID          string                `json:"id"`
+	Type        string                `json:"type"`
+	AppID       string                `json:"app_id,omitempty"`
+	Status      string                `json:"status"`
+	LastError   string                `json:"last_error,omitempty"`
+	Srtp        string                `json:"srtp,omitempty"`
+	CreatedAt   string                `json:"created_at"`
+	SIPRegister *SIPRegisterTrunkView `json:"sip_register,omitempty"`
+	IpIp        *IPIPTrunkView        `json:"ip_ip,omitempty"`
 }
 
 // TrunksListResponse is a trunks list response.

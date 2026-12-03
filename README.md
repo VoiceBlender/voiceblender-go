@@ -242,14 +242,25 @@ See the [`examples/`](examples/) directory for complete working examples:
 
 ## Code generation
 
-Models, request types, response types, and event types are generated from
-`openapi.yaml`:
+Models, request types, response types, client methods and event types are
+generated from VoiceBlender's `openapi.yaml`, and the VSI commands from
+`asyncapi.yaml` (both read from `../VoiceBlender`; override with
+`VOICEBLENDER=/path`):
 
 ```bash
-make generate   # regenerate from OpenAPI spec
-make build      # build all packages
-make vet        # run go vet and build
+make generate          # test the generator, then regenerate from the specs
+make check-generated   # fail if the committed files lag behind the specs
+make test-generator    # generator tests only
+make build             # build all packages
+make vet               # run go vet and build
 ```
+
+The generator stops without writing anything when it meets something it
+cannot map faithfully: an operation whose tag no output file covers, an
+override for an operationId or property the spec no longer has, a webhook
+payload it cannot read, or a spec version it was not written for. Fix the
+tables in `cmd/generate/main.go` (or the spec) rather than working around the
+error. Run `make check-generated` before tagging a release.
 
 ## License
 
