@@ -36,6 +36,8 @@ type LegRingingEvent struct {
 	SourceAddress string            `json:"source_address,omitempty"`
 	Authenticated bool              `json:"authenticated,omitempty"`
 	AuthUsername  string            `json:"auth_username,omitempty"`
+	// SIP Call-ID of the INVITE. On SIP and WhatsApp legs VoiceBlender dials, it equals `leg_id`.
+	SIPCallID string `json:"sip_call_id,omitempty"`
 }
 
 // LegEarlyMediaEvent is fired when: outbound leg received 183 Session Progress with SDP; media pipeline active
@@ -64,8 +66,10 @@ type LegDisconnectedEvent struct {
 	// Leg identifier.
 	LegID string `json:"leg_id,omitempty"`
 	AppID string `json:"app_id,omitempty"`
-	Cdr   struct {
-		// Disconnect reason. Common SIP failures are mapped to named reasons; unmapped 4xx/5xx/6xx codes appear as sip_{code}. This is an open set — treat an unrecognized value as a new reason rather than an error. Known values: api_hangup, room_deleted, remote_bye, caller_cancel, max_duration, session_expired, rtp_timeout, busy, declined, rejected, unavailable, not_found, forbidden, server_error, ring_timeout, unauthorized, timeout, cancelled, not_acceptable, service_unavailable, invite_failed, connect_failed, challenged, transfer_completed, transfer_originate_failed, transfer_connect_failed, bad_answer, siprec_answer_failed, mixer_panic, hangup, peer_slow, connection_reset, ws_error, ws_dial_failed, moq_error, ice_failure, ice_failed, ice_disconnected, peer_closed, dtls_failed, livekit_client_initiated, livekit_duplicate_identity, livekit_server_shutdown, livekit_kicked, livekit_room_deleted, livekit_state_mismatch, livekit_join_failure, livekit_migration, livekit_signal_close, livekit_room_closed, livekit_user_unavailable, livekit_user_rejected, livekit_token_expired, livekit_media_failure, livekit_disconnected, livekit_client_closed, livekit_signal_closed, livekit_signal_error, livekit_pc_setup_failed, livekit_add_track_failed, livekit_publisher_failed, livekit_subscriber_failed, livekit_signal_loop_exit, livekit_set_remote_desc_failed, livekit_create_answer_failed, livekit_set_local_desc_failed, livekit_signal_send_failed, livekit_set_publisher_remote_failed, livekit_participant_left.
+	// SIP Call-ID of the leg's INVITE, present on SIP, inbound SIPREC and WhatsApp legs. On the SIP and WhatsApp legs VoiceBlender dials it equals `leg_id`.
+	SIPCallID string `json:"sip_call_id,omitempty"`
+	Cdr       struct {
+		// Disconnect reason. Common SIP failures are mapped to named reasons; unmapped 4xx/5xx/6xx codes appear as sip_{code}. This is an open set — treat an unrecognized value as a new reason rather than an error. Known values: api_hangup, room_deleted, remote_bye, caller_cancel, max_duration, session_expired, rtp_timeout, server_shutdown, busy, declined, rejected, unavailable, not_found, forbidden, server_error, ring_timeout, unauthorized, timeout, cancelled, not_acceptable, service_unavailable, invite_failed, connect_failed, challenged, transfer_completed, transfer_originate_failed, transfer_connect_failed, bad_answer, siprec_answer_failed, mixer_panic, hangup, peer_slow, connection_reset, ws_error, ws_dial_failed, moq_error, ice_failure, ice_failed, ice_disconnected, peer_closed, dtls_failed, livekit_client_initiated, livekit_duplicate_identity, livekit_server_shutdown, livekit_kicked, livekit_room_deleted, livekit_state_mismatch, livekit_join_failure, livekit_migration, livekit_signal_close, livekit_room_closed, livekit_user_unavailable, livekit_user_rejected, livekit_token_expired, livekit_media_failure, livekit_disconnected, livekit_client_closed, livekit_signal_closed, livekit_signal_error, livekit_pc_setup_failed, livekit_add_track_failed, livekit_publisher_failed, livekit_subscriber_failed, livekit_signal_loop_exit, livekit_set_remote_desc_failed, livekit_create_answer_failed, livekit_set_local_desc_failed, livekit_signal_send_failed, livekit_set_publisher_remote_failed, livekit_participant_left.
 		Reason string `json:"reason"`
 		// Seconds from leg creation to disconnect.
 		DurationTotal float64 `json:"duration_total"`
@@ -82,6 +86,17 @@ type LegDisconnectedEvent struct {
 		RtpPacketsLost int `json:"rtp_packets_lost"`
 		// Inter-arrival jitter in milliseconds (RFC 3550 §A.8).
 		RtpJitterMs float64 `json:"rtp_jitter_ms"`
+		// The audio this server sent, as the peer described it in its RTCP receiver reports. Present only on SIP legs that negotiated RTCP multiplexing (a=rtcp-mux) and whose peer sent at least one report on our stream.
+		Outbound *struct {
+			// RTP packets this server sent on the stream.
+			RtpPacketsSent int `json:"rtp_packets_sent"`
+			// Cumulative packets the peer reported lost.
+			RtpPacketsLost int `json:"rtp_packets_lost"`
+			// Inter-arrival jitter the peer measured on our stream, in milliseconds.
+			RtpJitterMs float64 `json:"rtp_jitter_ms"`
+			// Round-trip time from the peer's echo of our last sender report (RFC 3550 §6.4.1). Omitted when the peer never echoed one.
+			RTTMs float64 `json:"rtt_ms,omitempty"`
+		} `json:"outbound,omitempty"`
 	} `json:"quality,omitempty"`
 }
 
@@ -882,7 +897,7 @@ type SIPOutboundRegistrationFailedEvent struct {
 	Error      string `json:"error,omitempty"`
 }
 
-// SIPOutboundRegistrationExpiredEvent is fired when: outbound SIP trunk removed (DELETE, shutdown, or refresh failed past granted lifetime)
+// SIPOutboundRegistrationExpiredEvent is fired when: outbound SIP trunk removed (DELETE, shutdown, or refresh failed past granted lifetime) or unregistered for a drain
 type SIPOutboundRegistrationExpiredEvent struct {
 	Event
 	AppID     string `json:"app_id,omitempty"`
@@ -912,6 +927,25 @@ type SIPTrunkDownEvent struct {
 	PeerURI    string `json:"peer_uri,omitempty"`
 	StatusCode int    `json:"status_code,omitempty"`
 	Reason     string `json:"reason,omitempty"`
+}
+
+// InstanceStatusChangedEvent is fired when: instance status changed (starting, ready, draining, drained, stopping); sent to every VSI client whatever its app_id filter
+type InstanceStatusChangedEvent struct {
+	Event
+	// Previous status: starting, ready, draining, drained or stopping.
+	From string `json:"from,omitempty"`
+	// New status: starting, ready, draining, drained or stopping.
+	To string `json:"to,omitempty"`
+	// Legs on the instance at the change.
+	Legs int `json:"legs,omitempty"`
+	// Rooms on the instance at the change.
+	Rooms int `json:"rooms,omitempty"`
+	// What started the drain: api or signal. Empty when not draining.
+	DrainSource string `json:"drain_source,omitempty"`
+	// True when the process exits once drained (a SIGUSR1 drain).
+	ExitWhenDrained bool `json:"exit_when_drained,omitempty"`
+	// When the drain times out and the ordered shutdown runs (RFC 3339). Absent when there is no limit.
+	DrainDeadline string `json:"drain_deadline,omitempty"`
 }
 
 // ParseEvent unmarshals raw JSON into the appropriate typed event struct.
@@ -1337,6 +1371,12 @@ func ParseEvent(data []byte) (interface{}, error) {
 		return &e, nil
 	case EventSIPTrunkDown:
 		var e SIPTrunkDownEvent
+		if err := json.Unmarshal(data, &e); err != nil {
+			return nil, err
+		}
+		return &e, nil
+	case EventInstanceStatusChanged:
+		var e InstanceStatusChangedEvent
 		if err := json.Unmarshal(data, &e); err != nil {
 			return nil, err
 		}

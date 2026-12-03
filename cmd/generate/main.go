@@ -4,7 +4,8 @@
 //   - models.go    — Leg, Room, Webhook structs + LegType/LegState/WebhookEventType enums
 //   - requests.go  — every component schema not owned by another file below
 //   - responses.go — StatusResponse
-//   - events.go    — typed event structs from x-webhooks + ParseEvent dispatcher
+//   - events.go    — typed event structs from webhooks (x-webhooks in 3.0) + ParseEvent dispatcher
+//   - instance.go  — Client methods for /drain
 //   - legs.go      — Client methods for /legs endpoints
 //   - rooms.go     — Client methods for /rooms endpoints
 //   - webrtc.go    — Client methods for /webrtc endpoints
@@ -62,19 +63,143 @@ func (op *orderedProps) UnmarshalYAML(n *yaml.Node) error {
 	return nil
 }
 
-// Schema represents an OpenAPI Schema Object.
+// Schema represents an OpenAPI Schema Object. It accepts both the 3.0 and
+// the 3.1 spelling of nullability (see UnmarshalYAML), normalising them to
+// Type plus Nullable so the generators only deal with one form.
 type Schema struct {
-	Type                 string       `yaml:"type"`
+	Type                 string
+	Properties           orderedProps
+	Required             []string
+	Enum                 []string
+	Items                *Schema
+	Ref                  string
+	AllOf                []*Schema
+	AdditionalProperties *Schema
+	Description          string
+	Format               string
+	Nullable             bool
+	// Unsupported names a construct with no single Go type (several non-null
+	// types, a oneOf of several schemas); the schema renders as untyped.
+	Unsupported string
+}
+
+// rawSchema is the on-disk shape of a Schema Object before normalisation.
+type rawSchema struct {
+	Type                 yaml.Node    `yaml:"type"`
 	Properties           orderedProps `yaml:"properties"`
 	Required             []string     `yaml:"required"`
-	Enum                 []string     `yaml:"enum"`
+	Enum                 []yaml.Node  `yaml:"enum"`
 	Items                *Schema      `yaml:"items"`
 	Ref                  string       `yaml:"$ref"`
 	AllOf                []*Schema    `yaml:"allOf"`
-	AdditionalProperties *Schema      `yaml:"additionalProperties"`
+	AnyOf                []*Schema    `yaml:"anyOf"`
+	OneOf                []*Schema    `yaml:"oneOf"`
+	AdditionalProperties yaml.Node    `yaml:"additionalProperties"`
 	Description          string       `yaml:"description"`
 	Format               string       `yaml:"format"`
 	Nullable             bool         `yaml:"nullable"`
+}
+
+// UnmarshalYAML normalises the forms OpenAPI 3.0 and 3.1 use for the same
+// thing:
+//
+//   - type: [object, "null"] (3.1)            → Type "object", Nullable
+//   - type: object, nullable: true (3.0)      → Type "object", Nullable
+//   - anyOf/oneOf: [{$ref: X}, {type: null}]  → AllOf [{$ref: X}], Nullable
+//   - additionalProperties: true|false        → nil (an untyped map)
+//
+// A schema that is only type: "null" keeps Type "null".
+//
+// Anything it cannot represent as one Go type (several non-null types, a
+// oneOf of several schemas) is left with an empty Type, which every type
+// mapper renders as an untyped value, and is reported by schemaProblems.
+func (s *Schema) UnmarshalYAML(n *yaml.Node) error {
+	var r rawSchema
+	if err := n.Decode(&r); err != nil {
+		return err
+	}
+	*s = Schema{
+		Properties:  r.Properties,
+		Required:    r.Required,
+		Items:       r.Items,
+		Ref:         r.Ref,
+		AllOf:       r.AllOf,
+		Description: r.Description,
+		Format:      r.Format,
+		Nullable:    r.Nullable,
+	}
+
+	switch r.Type.Kind {
+	case 0:
+	case yaml.ScalarNode:
+		// A bare "null" stays a type of its own: genVSI reads it as "no payload".
+		s.Type = r.Type.Value
+		s.Nullable = s.Nullable || s.Type == "null"
+	case yaml.SequenceNode:
+		var types []string
+		for _, t := range r.Type.Content {
+			if t.Value == "null" {
+				s.Nullable = true
+				continue
+			}
+			types = append(types, t.Value)
+		}
+		switch len(types) {
+		case 1:
+			s.Type = types[0]
+		case 0:
+			s.Type = "null"
+		default:
+			s.Unsupported = "type: [" + strings.Join(types, ", ") + "]"
+		}
+	default:
+		return fmt.Errorf("line %d: type must be a string or a list of strings", r.Type.Line)
+	}
+
+	for _, e := range r.Enum {
+		if e.Kind != yaml.ScalarNode || e.Tag == "!!null" {
+			continue
+		}
+		s.Enum = append(s.Enum, e.Value)
+	}
+
+	if r.AdditionalProperties.Kind == yaml.MappingNode {
+		var ap Schema
+		if err := r.AdditionalProperties.Decode(&ap); err != nil {
+			return fmt.Errorf("additionalProperties: %w", err)
+		}
+		s.AdditionalProperties = &ap
+	}
+
+	for _, union := range [][]*Schema{r.AnyOf, r.OneOf} {
+		if len(union) == 0 {
+			continue
+		}
+		var branches []*Schema
+		for _, b := range union {
+			if b.Type == "null" {
+				s.Nullable = true
+				continue
+			}
+			branches = append(branches, b)
+		}
+		if len(branches) != 1 {
+			s.Unsupported = fmt.Sprintf("a union of %d schemas", len(branches))
+			continue
+		}
+		b := branches[0]
+		if b.Ref != "" {
+			s.AllOf = append(s.AllOf, &Schema{Ref: b.Ref})
+			continue
+		}
+		desc, nullable := s.Description, s.Nullable
+		*s = *b
+		if desc != "" {
+			s.Description = desc
+		}
+		s.Nullable = s.Nullable || nullable
+	}
+	return nil
 }
 
 // ── Path/Operation YAML types ────────────────────────────────────────────────
@@ -88,12 +213,28 @@ type PathItem struct {
 	Delete *Operation `yaml:"delete"`
 }
 
+// unmodelledMethods are Path Item keys that hold an operation PathItem has no
+// field for; decoding one would drop the operation without a trace.
+var unmodelledMethods = map[string]bool{"head": true, "options": true, "trace": true, "query": true}
+
+func (p *PathItem) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			if k := n.Content[i].Value; unmodelledMethods[k] {
+				return fmt.Errorf("%s operations are not supported by cmd/generate", strings.ToUpper(k))
+			}
+		}
+	}
+	type plain PathItem
+	return n.Decode((*plain)(p))
+}
+
 // Operation represents an OpenAPI Operation Object.
 type Operation struct {
-	OperationID string         `yaml:"operationId"`
-	Summary     string         `yaml:"summary"`
-	Tags        []string       `yaml:"tags"`
-	RequestBody *OpRequestBody `yaml:"requestBody"`
+	OperationID string                 `yaml:"operationId"`
+	Summary     string                 `yaml:"summary"`
+	Tags        []string               `yaml:"tags"`
+	RequestBody *OpRequestBody         `yaml:"requestBody"`
 	Responses   map[string]*OpResponse `yaml:"responses"`
 }
 
@@ -159,7 +300,7 @@ func (os *orderedSchemas) UnmarshalYAML(n *yaml.Node) error {
 	return nil
 }
 
-// orderedWebhooks unmarshals x-webhooks while preserving document order.
+// orderedWebhooks unmarshals webhooks / x-webhooks preserving document order.
 type orderedWebhooks struct {
 	keys []string
 	vals map[string]*PathItem
@@ -167,7 +308,7 @@ type orderedWebhooks struct {
 
 func (ow *orderedWebhooks) UnmarshalYAML(n *yaml.Node) error {
 	if n.Kind != yaml.MappingNode {
-		return fmt.Errorf("expected mapping node for x-webhooks, got %v", n.Kind)
+		return fmt.Errorf("expected mapping node for webhooks, got %v", n.Kind)
 	}
 	ow.vals = make(map[string]*PathItem)
 	for i := 0; i+1 < len(n.Content); i += 2 {
@@ -183,11 +324,44 @@ func (ow *orderedWebhooks) UnmarshalYAML(n *yaml.Node) error {
 }
 
 type openAPISpec struct {
+	OpenAPI    string          `yaml:"openapi"`
 	Paths      orderedPaths    `yaml:"paths"`
+	Webhooks   orderedWebhooks `yaml:"webhooks"`
 	XWebhooks  orderedWebhooks `yaml:"x-webhooks"`
 	Components struct {
 		Schemas orderedSchemas `yaml:"schemas"`
 	} `yaml:"components"`
+}
+
+// events returns the event payloads: OpenAPI 3.1's native webhooks, or the
+// x-webhooks extension a 3.0 spec carries them in. A spec with neither is an
+// error rather than an empty events.go.
+func (s *openAPISpec) events() (orderedWebhooks, error) {
+	switch {
+	case len(s.Webhooks.keys) > 0 && len(s.XWebhooks.keys) > 0:
+		return orderedWebhooks{}, fmt.Errorf("spec has both webhooks and x-webhooks; expected one")
+	case len(s.Webhooks.keys) > 0:
+		return s.Webhooks, nil
+	case len(s.XWebhooks.keys) > 0:
+		return s.XWebhooks, nil
+	}
+	return orderedWebhooks{}, fmt.Errorf("spec has no webhooks (or x-webhooks); refusing to generate an empty events.go")
+}
+
+// checkVersion rejects spec versions this generator was not written for, so a
+// format change fails loudly instead of being half-read.
+func checkVersion(kind, version, wantMajor string, minors ...string) error {
+	parts := strings.SplitN(version, ".", 3)
+	if len(parts) < 2 || parts[0] != wantMajor {
+		return fmt.Errorf("%s version %q is not supported (want %s.x)", kind, version, wantMajor)
+	}
+	for _, m := range minors {
+		if parts[1] == m {
+			return nil
+		}
+	}
+	return fmt.Errorf("%s version %q is not supported (want %s.{%s}); teach cmd/generate the new format first",
+		kind, version, wantMajor, strings.Join(minors, ","))
 }
 
 // ── AsyncAPI 3.0 model ────────────────────────────────────────────────────────
@@ -221,6 +395,7 @@ func (oo *orderedAAOperations) UnmarshalYAML(n *yaml.Node) error {
 }
 
 type asyncAPISpec struct {
+	AsyncAPI   string                `yaml:"asyncapi"`
 	Channels   map[string]*aaChannel `yaml:"channels"`
 	Operations orderedAAOperations   `yaml:"operations"`
 	Components struct {
@@ -355,8 +530,10 @@ func specRefs(spec *openAPISpec) map[string]bool {
 	for _, p := range spec.Paths.keys {
 		collectPathItemRefs(spec.Paths.vals[p], refs)
 	}
-	for _, w := range spec.XWebhooks.keys {
-		collectPathItemRefs(spec.XWebhooks.vals[w], refs)
+	for _, wh := range []orderedWebhooks{spec.Webhooks, spec.XWebhooks} {
+		for _, w := range wh.keys {
+			collectPathItemRefs(wh.vals[w], refs)
+		}
 	}
 	return refs
 }
@@ -414,9 +591,7 @@ var typeRenames = map[string]string{
 }
 
 // fieldNameOverrides: schemaName → propName → Go field name.
-var fieldNameOverrides = map[string]map[string]string{
-	"Leg": {"leg_id": "ID"},
-}
+var fieldNameOverrides = map[string]map[string]string{}
 
 // fieldTypeOverrides: schemaName → propName → Go type string (overrides computed type).
 var fieldTypeOverrides = map[string]map[string]string{
@@ -846,45 +1021,73 @@ func eventTypeName(name string) string {
 	return toCamel(strings.NewReplacer(".", "_", "-", "_").Replace(name)) + "Event"
 }
 
-// extractWebhooks parses x-webhooks into a slice of webhookEventInfo.
-func extractWebhooks(wh orderedWebhooks) []webhookEventInfo {
+// extractWebhooks parses the webhooks section into a slice of
+// webhookEventInfo. A webhook whose payload it cannot read is an error: a
+// skipped one would silently drop an event type from the SDK.
+func extractWebhooks(wh orderedWebhooks, schemas map[string]*Schema) ([]webhookEventInfo, error) {
 	var events []webhookEventInfo
 	for _, name := range wh.keys {
 		item := wh.vals[name]
 		op := item.Post
-		if op == nil {
-			continue
-		}
-		if op.RequestBody == nil {
-			continue
+		if op == nil || op.RequestBody == nil {
+			return nil, fmt.Errorf("webhook %q: no POST requestBody", name)
 		}
 		media, ok := op.RequestBody.Content["application/json"]
 		if !ok || media.Schema == nil {
-			continue
+			return nil, fmt.Errorf("webhook %q: no application/json schema", name)
 		}
-		s := media.Schema
 
 		info := webhookEventInfo{
 			eventName: name,
 			summary:   op.Summary,
 			required:  make(map[string]bool),
 		}
-
-		// The schema is allOf: [WebhookEvent ref, inline properties].
-		// We only want the inline properties (skip $ref entries).
-		for _, part := range s.AllOf {
-			if part.Ref != "" {
-				continue
-			}
-			info.props = part.Properties
-			for _, r := range part.Required {
-				info.required[r] = true
-			}
+		if err := collectEventProps(&info, media.Schema, schemas, true); err != nil {
+			return nil, fmt.Errorf("webhook %q: %w", name, err)
 		}
-
 		events = append(events, info)
 	}
-	return events
+	return events, nil
+}
+
+// collectEventProps gathers an event payload's own properties. The payload is
+// usually allOf [WebhookEvent ref, inline object]; the WebhookEvent envelope
+// is the embedded Event struct, so a ref to it contributes nothing. Any other
+// ref is followed into components.schemas, and inline parts are merged.
+func collectEventProps(info *webhookEventInfo, s *Schema, schemas map[string]*Schema, top bool) error {
+	if s.Ref != "" {
+		name := deref(s.Ref)
+		if name == "WebhookEvent" {
+			return nil
+		}
+		target, ok := schemas[name]
+		if !ok {
+			return fmt.Errorf("payload references undefined schema %q", name)
+		}
+		return collectEventProps(info, target, schemas, false)
+	}
+	if top && len(s.AllOf) == 0 && len(s.Properties.keys) == 0 {
+		return fmt.Errorf("payload is neither allOf, a $ref nor an object with properties")
+	}
+	for _, part := range s.AllOf {
+		if err := collectEventProps(info, part, schemas, false); err != nil {
+			return err
+		}
+	}
+	for _, p := range s.Properties.keys {
+		if _, dup := info.props.vals[p]; dup {
+			continue
+		}
+		if info.props.vals == nil {
+			info.props.vals = map[string]*Schema{}
+		}
+		info.props.keys = append(info.props.keys, p)
+		info.props.vals[p] = s.Properties.vals[p]
+	}
+	for _, r := range s.Required {
+		info.required[r] = true
+	}
+	return nil
 }
 
 // eventFieldName returns the Go field name for an event payload property.
@@ -902,6 +1105,18 @@ func eventFieldName(eventName, prop string) string {
 	return toCamel(segs[len(segs)-1]) + name
 }
 
+// eventFieldType is goType plus inline structs for object properties that
+// declare their fields, as a pointer when the object may be null.
+func eventFieldType(s *Schema) string {
+	if s.Type != "object" || len(s.Properties.keys) == 0 {
+		return goType(s)
+	}
+	if s.Nullable {
+		return "*" + genNestedStruct(s)
+	}
+	return genNestedStruct(s)
+}
+
 // genNestedStruct generates an inline struct type string for an object property.
 func genNestedStruct(s *Schema) string {
 	var b strings.Builder
@@ -913,10 +1128,7 @@ func genNestedStruct(s *Schema) string {
 	for _, prop := range s.Properties.keys {
 		ps := s.Properties.vals[prop]
 		fieldName := toCamel(prop)
-		fieldType := goType(ps)
-		if ps.Type == "object" && ps.Properties.keys != nil {
-			fieldType = genNestedStruct(ps)
-		}
+		fieldType := eventFieldType(ps)
 		tag := prop
 		if !reqSet[prop] {
 			tag += ",omitempty"
@@ -930,10 +1142,10 @@ func genNestedStruct(s *Schema) string {
 	return b.String()
 }
 
-func genEvents(webhooks orderedWebhooks) []byte {
-	events := extractWebhooks(webhooks)
-	if len(events) == 0 {
-		return nil
+func genEvents(webhooks orderedWebhooks, schemas map[string]*Schema) ([]byte, error) {
+	events, err := extractWebhooks(webhooks, schemas)
+	if err != nil {
+		return nil, err
 	}
 
 	var b bytes.Buffer
@@ -958,16 +1170,7 @@ func genEvents(webhooks orderedWebhooks) []byte {
 		for _, prop := range ev.props.keys {
 			ps := ev.props.vals[prop]
 			fieldName := eventFieldName(ev.eventName, prop)
-			fieldType := goType(ps)
-
-			// Handle nested object properties with known structure.
-			if ps.Type == "object" && ps.Properties.keys != nil {
-				if ps.Nullable {
-					fieldType = "*" + genNestedStruct(ps)
-				} else {
-					fieldType = genNestedStruct(ps)
-				}
-			}
+			fieldType := eventFieldType(ps)
 
 			tag := prop
 			if !ev.required[prop] {
@@ -1007,7 +1210,7 @@ func genEvents(webhooks orderedWebhooks) []byte {
 	b.WriteString("\t}\n")
 	b.WriteString("}\n")
 
-	return fmtGo(composeFile(generatedHeader, b.Bytes(), "encoding/json", "fmt", "time"))
+	return fmtGo(composeFile(generatedHeader, b.Bytes(), "encoding/json", "fmt", "time")), nil
 }
 
 // ── Client method generation from paths ──────────────────────────────────────
@@ -1113,19 +1316,19 @@ var httpMethodConst = map[string]string{
 // their full names (e.g. createLeg → CreateLeg, listRooms → ListRooms).
 var methodNameOverrides = map[string]string{
 	// Leg-scoped: drop "Leg" suffix.
-	"deleteLeg":          "Hangup",
-	"answerLeg":          "Answer",
-	"earlyMediaLeg":      "EarlyMedia",
-	"ringLeg":            "Ring",
-	"muteLeg":            "Mute",
-	"unmuteLeg":          "Unmute",
-	"holdLeg":            "Hold",
-	"unholdLeg":          "Unhold",
-	"transferLeg":        "Transfer",
+	"deleteLeg":     "Hangup",
+	"answerLeg":     "Answer",
+	"earlyMediaLeg": "EarlyMedia",
+	"ringLeg":       "Ring",
+	"muteLeg":       "Mute",
+	"unmuteLeg":     "Unmute",
+	"holdLeg":       "Hold",
+	"unholdLeg":     "Unhold",
+	"transferLeg":   "Transfer",
 	// "Accept" / "Reject" would collide with the Leg.AcceptDTMF data field; use
 	// the toggle verbs instead.
-	"acceptDTMFLeg": "EnableDTMF",
-	"rejectDTMFLeg": "DisableDTMF",
+	"acceptDTMFLeg":      "EnableDTMF",
+	"rejectDTMFLeg":      "DisableDTMF",
 	"playLeg":            "Play",
 	"volumePlayLeg":      "VolumePlay",
 	"stopPlayLeg":        "StopPlay",
@@ -1229,17 +1432,18 @@ var requestTypeOverrides = map[string]string{
 
 // skipOperations are not generated (websocket, observability, etc.).
 var skipOperations = map[string]bool{
-	"wsRoom":          true,
-	"vsi":             true,
-	"getMetrics":      true,
-	"pprofIndex":      true,
-	"pprofCPU":        true,
-	"pprofHeap":       true,
-	"pprofGoroutine":  true,
+	"wsRoom":         true,
+	"vsi":            true,
+	"getMetrics":     true,
+	"pprofIndex":     true,
+	"pprofCPU":       true,
+	"pprofHeap":      true,
+	"pprofGoroutine": true,
 }
 
 // tagFile maps an OpenAPI tag to the output Go filename.
 var tagFile = map[string]string{
+	"Instance":          "instance.go",
 	"Legs":              "legs.go",
 	"Rooms":             "rooms.go",
 	"WebRTC":            "webrtc.go",
@@ -1247,8 +1451,17 @@ var tagFile = map[string]string{
 	"SIP Registrations": "registrations.go",
 }
 
+// ignoredTags are spec tags whose operations deliberately have no generated
+// client method. Every other tag must be routed by tagFile: an unknown tag is
+// an error, so a new API area cannot silently miss the SDK.
+var ignoredTags = map[string]string{
+	"Observability": "metrics, health and pprof are for operators, not SDK callers",
+}
+
 // extractOps walks the parsed paths and returns operations grouped by tag.
-func extractOps(paths orderedPaths) []opInfo {
+// Every operation must end up generated, skipped by name or tag, or be an
+// error — never dropped silently.
+func extractOps(paths orderedPaths) ([]opInfo, error) {
 	var ops []opInfo
 
 	for _, path := range paths.keys {
@@ -1273,12 +1486,19 @@ func extractOps(paths orderedPaths) []opInfo {
 			if skipOperations[op.OperationID] {
 				continue
 			}
+			where := fmt.Sprintf("%s %s (%s)", mo.verb, path, op.OperationID)
+			if op.OperationID == "" {
+				return nil, fmt.Errorf("%s: no operationId", where)
+			}
 			if len(op.Tags) == 0 {
-				continue
+				return nil, fmt.Errorf("%s: no tags; add one routed by tagFile or list it in skipOperations", where)
 			}
 			tag := op.Tags[0]
-			if _, ok := tagFile[tag]; !ok {
+			if _, ignored := ignoredTags[tag]; ignored {
 				continue
+			}
+			if _, ok := tagFile[tag]; !ok {
+				return nil, fmt.Errorf("%s: tag %q is neither in tagFile nor in ignoredTags", where, tag)
 			}
 
 			allParams := extractPathParams(path)
@@ -1301,11 +1521,11 @@ func extractOps(paths orderedPaths) []opInfo {
 			if override, ok := requestTypeOverrides[op.OperationID]; ok {
 				info.reqType = override
 			} else if op.RequestBody != nil {
-				if media, ok := op.RequestBody.Content["application/json"]; ok && media.Schema != nil {
-					if media.Schema.Ref != "" {
-						info.reqType = goTypeName(deref(media.Schema.Ref))
-					}
+				media, ok := op.RequestBody.Content["application/json"]
+				if !ok || media.Schema == nil || media.Schema.Ref == "" {
+					return nil, fmt.Errorf("%s: request body is not a $ref to a component schema; add a requestTypeOverrides entry", where)
 				}
+				info.reqType = goTypeName(deref(media.Schema.Ref))
 			}
 
 			// Response type.
@@ -1330,7 +1550,7 @@ func extractOps(paths orderedPaths) []opInfo {
 					} else if s.Ref != "" {
 						info.respType = goTypeName(deref(s.Ref))
 					} else {
-						info.respType = "StatusResponse"
+						return nil, fmt.Errorf("%s: %s response is not a $ref (or array of $ref) to a component schema; add a responseTypeOverrides entry", where, code)
 					}
 					break
 				}
@@ -1342,7 +1562,7 @@ func extractOps(paths orderedPaths) []opInfo {
 			ops = append(ops, info)
 		}
 	}
-	return ops
+	return ops, nil
 }
 
 // goMethodName returns the Go method name for an operation.
@@ -1734,18 +1954,240 @@ func genVSI(spec *asyncAPISpec, openSchemas map[string]*Schema, openEmitted map[
 func fmtGo(src []byte) []byte {
 	out, err := format.Source(src)
 	if err != nil {
-		// Return the unformatted source so the error is visible in the output.
-		log.Printf("warning: gofmt failed: %v\n--- source ---\n%s", err, src)
+		// write re-runs gofmt and fails on this source with the error.
 		return src
 	}
 	return out
 }
 
-func write(path string, data []byte) {
+func write(path string, data []byte) error {
+	if _, err := format.Source(data); err != nil {
+		return fmt.Errorf("%s: generated code does not parse: %w\n--- source ---\n%s", filepath.Base(path), err, data)
+	}
 	if err := os.WriteFile(path, data, 0o644); err != nil {
-		log.Fatalf("write %s: %v", path, err)
+		return fmt.Errorf("write %s: %w", path, err)
 	}
 	log.Printf("wrote %s", path)
+	return nil
+}
+
+// ── Drift checks ──────────────────────────────────────────────────────────────
+//
+// The override tables above are keyed by operationId, schema and property
+// names. When the spec renames or removes one, its entry stops matching and
+// the generated API changes shape without any error (a method silently loses
+// its name override, a field its pointer type). overrideProblems turns every
+// such orphan into an error.
+
+func overrideProblems(spec *openAPISpec) []string {
+	ops := map[string]string{} // operationId → path
+	tagUsed := map[string]bool{}
+	for _, path := range spec.Paths.keys {
+		item := spec.Paths.vals[path]
+		for _, op := range []*Operation{item.Get, item.Post, item.Put, item.Patch, item.Delete} {
+			if op == nil {
+				continue
+			}
+			ops[op.OperationID] = path
+			if len(op.Tags) > 0 && !skipOperations[op.OperationID] {
+				tagUsed[op.Tags[0]] = true
+			}
+		}
+	}
+	schemas := spec.Components.Schemas.vals
+
+	var problems []string
+	opTables := []struct {
+		name string
+		keys []string
+	}{
+		{"methodNameOverrides", mapKeys(methodNameOverrides)},
+		{"responseTypeOverrides", mapKeys(responseTypeOverrides)},
+		{"requestTypeOverrides", mapKeys(requestTypeOverrides)},
+		{"skipOperations", mapKeys(skipOperations)},
+		{"forceClientReceiver", mapKeys(forceClientReceiver)},
+		{"pathEscapeParams", mapKeys(pathEscapeParams)},
+	}
+	for _, t := range opTables {
+		for _, id := range t.keys {
+			if _, ok := ops[id]; !ok {
+				problems = append(problems, fmt.Sprintf("%s[%q]: no operation with that operationId", t.name, id))
+			}
+		}
+	}
+	for id, params := range pathEscapeParams {
+		path, ok := ops[id]
+		if !ok {
+			continue
+		}
+		for _, p := range params {
+			if !strings.Contains(path, "{"+p+"}") {
+				problems = append(problems, fmt.Sprintf("pathEscapeParams[%q]: %s has no {%s}", id, path, p))
+			}
+		}
+	}
+
+	propTables := []struct {
+		name  string
+		props map[string][]string
+	}{
+		{"fieldNameOverrides", nestedKeys(fieldNameOverrides)},
+		{"fieldTypeOverrides", nestedKeys(fieldTypeOverrides)},
+		{"enumTypeRefs", nestedKeys(enumTypeRefs)},
+	}
+	for _, t := range propTables {
+		for schema, props := range t.props {
+			sc, ok := schemas[schema]
+			if !ok {
+				problems = append(problems, fmt.Sprintf("%s[%q]: no such schema", t.name, schema))
+				continue
+			}
+			for _, p := range props {
+				if !schemaHasProp(sc, p, schemas) {
+					// ICECandidateInit.usernameFragment is added on purpose.
+					if t.name == "fieldTypeOverrides" && schema == "ICECandidateInit" {
+						continue
+					}
+					problems = append(problems, fmt.Sprintf("%s[%q][%q]: schema has no such property", t.name, schema, p))
+				}
+			}
+		}
+	}
+	for _, t := range []struct {
+		name string
+		keys []string
+	}{
+		{"typeRenames", mapKeys(typeRenames)},
+		{"schemasEmittedElsewhere", mapKeys(schemasEmittedElsewhere)},
+	} {
+		for _, name := range t.keys {
+			if _, ok := schemas[name]; !ok {
+				problems = append(problems, fmt.Sprintf("%s[%q]: no such schema", t.name, name))
+			}
+		}
+	}
+
+	for _, t := range []struct {
+		name string
+		keys []string
+	}{
+		{"tagFile", mapKeys(tagFile)},
+		{"ignoredTags", mapKeys(ignoredTags)},
+	} {
+		for _, tag := range t.keys {
+			if !tagUsed[tag] {
+				problems = append(problems, fmt.Sprintf("%s[%q]: no operation carries that tag", t.name, tag))
+			}
+		}
+	}
+	problems = append(problems, requiredSchemaProblems(spec)...)
+	sort.Strings(problems)
+	return problems
+}
+
+// requiredSchemaProblems checks the schemas genModels and genEvents read
+// directly, so a spec change surfaces as an error instead of a nil deref or a
+// ParseEvent case that does not compile.
+func requiredSchemaProblems(spec *openAPISpec) []string {
+	schemas := spec.Components.Schemas.vals
+	var problems []string
+	if leg, ok := schemas["Leg"]; ok {
+		for _, p := range []string{"type", "state"} {
+			if ps, ok := leg.Properties.vals[p]; !ok || len(ps.Enum) == 0 {
+				problems = append(problems, fmt.Sprintf("schema Leg: property %q must carry an enum (LegType/LegState are built from it)", p))
+			}
+		}
+	}
+	evType, ok := schemas["WebhookEventType"]
+	if !ok || len(evType.Enum) == 0 {
+		return append(problems, "schema WebhookEventType must carry an enum of event names")
+	}
+	known := map[string]bool{}
+	for _, e := range evType.Enum {
+		known[e] = true
+	}
+	for _, wh := range []orderedWebhooks{spec.Webhooks, spec.XWebhooks} {
+		for _, name := range wh.keys {
+			if !known[name] {
+				problems = append(problems, fmt.Sprintf("webhook %q is missing from the WebhookEventType enum", name))
+			}
+		}
+	}
+	return problems
+}
+
+func schemaHasProp(s *Schema, prop string, schemas map[string]*Schema) bool {
+	if _, ok := s.Properties.vals[prop]; ok {
+		return true
+	}
+	for _, part := range s.AllOf {
+		if part.Ref != "" {
+			if t, ok := schemas[deref(part.Ref)]; ok && schemaHasProp(t, prop, schemas) {
+				return true
+			}
+			continue
+		}
+		if schemaHasProp(part, prop, schemas) {
+			return true
+		}
+	}
+	return false
+}
+
+func mapKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func nestedKeys[V any](m map[string]map[string]V) map[string][]string {
+	out := make(map[string][]string, len(m))
+	for k, inner := range m {
+		out[k] = mapKeys(inner)
+	}
+	return out
+}
+
+// unsupportedSchemas lists every schema that fell back to an untyped Go value
+// because it has no single type (see Schema.Unsupported).
+func unsupportedSchemas(spec *openAPISpec) []string {
+	var out []string
+	var walk func(where string, s *Schema)
+	walk = func(where string, s *Schema) {
+		if s == nil {
+			return
+		}
+		if s.Unsupported != "" {
+			out = append(out, where+": "+s.Unsupported)
+		}
+		for _, p := range s.Properties.keys {
+			walk(where+"."+p, s.Properties.vals[p])
+		}
+		walk(where+"[]", s.Items)
+		walk(where+"{}", s.AdditionalProperties)
+		for i, part := range s.AllOf {
+			walk(fmt.Sprintf("%s.allOf[%d]", where, i), part)
+		}
+	}
+	for _, name := range spec.Components.Schemas.keys {
+		if schemasEmittedElsewhere[name] {
+			continue
+		}
+		walk(name, spec.Components.Schemas.vals[name])
+	}
+	for _, wh := range []orderedWebhooks{spec.Webhooks, spec.XWebhooks} {
+		for _, name := range wh.keys {
+			if op := wh.vals[name].Post; op != nil && op.RequestBody != nil {
+				if m := op.RequestBody.Content["application/json"]; m != nil {
+					walk("webhook "+name, m.Schema)
+				}
+			}
+		}
+	}
+	return out
 }
 
 // ── Entry point ───────────────────────────────────────────────────────────────
@@ -1760,15 +2202,35 @@ func main() {
 		flag.Usage()
 		os.Exit(1)
 	}
+	if err := run(*openapi, *asyncapi, *out); err != nil {
+		log.Fatal(err)
+	}
+}
 
-	raw, err := os.ReadFile(*openapi)
+// run generates every file into out. It writes nothing unless the whole
+// spec was understood.
+func run(openapiPath, asyncapiPath, out string) error {
+	raw, err := os.ReadFile(openapiPath)
 	if err != nil {
-		log.Fatalf("read %s: %v", *openapi, err)
+		return fmt.Errorf("read %s: %w", openapiPath, err)
 	}
 
 	var spec openAPISpec
 	if err := yaml.Unmarshal(raw, &spec); err != nil {
-		log.Fatalf("parse openapi.yaml: %v", err)
+		return fmt.Errorf("parse openapi.yaml: %w", err)
+	}
+	if err := checkVersion("openapi", spec.OpenAPI, "3", "0", "1"); err != nil {
+		return err
+	}
+	if problems := overrideProblems(&spec); len(problems) > 0 {
+		return fmt.Errorf("cmd/generate tables are out of step with openapi.yaml:\n  %s", strings.Join(problems, "\n  "))
+	}
+	for _, u := range unsupportedSchemas(&spec) {
+		log.Printf("warning: %s has no single Go type; generated as an untyped value", u)
+	}
+	webhooks, err := spec.events()
+	if err != nil {
+		return err
 	}
 
 	schemas := spec.Components.Schemas.vals
@@ -1779,14 +2241,17 @@ func main() {
 	// so they need neither a placeholder alias nor a second declaration.
 	var aaSpec *asyncAPISpec
 	asyncDefined := map[string]bool{}
-	if *asyncapi != "" {
-		raw, err := os.ReadFile(*asyncapi)
+	if asyncapiPath != "" {
+		raw, err := os.ReadFile(asyncapiPath)
 		if err != nil {
-			log.Fatalf("read %s: %v", *asyncapi, err)
+			return fmt.Errorf("read %s: %w", asyncapiPath, err)
 		}
 		var s asyncAPISpec
 		if err := yaml.Unmarshal(raw, &s); err != nil {
-			log.Fatalf("parse asyncapi.yaml: %v", err)
+			return fmt.Errorf("parse asyncapi.yaml: %w", err)
+		}
+		if err := checkVersion("asyncapi", s.AsyncAPI, "3", "0", "1"); err != nil {
+			return err
 		}
 		aaSpec = &s
 		for name := range aaSpec.Components.Schemas {
@@ -1818,32 +2283,36 @@ func main() {
 		log.Printf("warning: %s is referenced but not defined in the spec; emitting a json.RawMessage alias", name)
 	}
 
-	// Generate type files.
-	write(filepath.Join(*out, "models.go"), genModels(schemas, placeholders))
-	write(filepath.Join(*out, "requests.go"), genRequests(schemas, schemaOrder))
-	write(filepath.Join(*out, "responses.go"), genResponses(schemas))
-	if evData := genEvents(spec.XWebhooks); evData != nil {
-		write(filepath.Join(*out, "events.go"), evData)
+	evData, err := genEvents(webhooks, schemas)
+	if err != nil {
+		return err
+	}
+	allOps, err := extractOps(spec.Paths)
+	if err != nil {
+		return err
 	}
 
-	// Generate client method files from paths.
-	allOps := extractOps(spec.Paths)
-
-	// Group by tag → file.
+	files := map[string][]byte{
+		"models.go":    genModels(schemas, placeholders),
+		"requests.go":  genRequests(schemas, schemaOrder),
+		"responses.go": genResponses(schemas),
+		"events.go":    evData,
+	}
 	grouped := make(map[string][]opInfo)
 	for _, op := range allOps {
 		grouped[op.tag] = append(grouped[op.tag], op)
 	}
 	for tag, file := range tagFile {
-		ops, ok := grouped[tag]
-		if !ok {
-			continue
-		}
-		write(filepath.Join(*out, file), genClientFile(ops))
+		files[file] = genClientFile(grouped[tag])
+	}
+	if aaSpec != nil {
+		files["vsi.go"] = genVSI(aaSpec, schemas, openEmitted)
 	}
 
-	// Generate VSI command file from asyncapi.yaml.
-	if aaSpec != nil {
-		write(filepath.Join(*out, "vsi.go"), genVSI(aaSpec, schemas, openEmitted))
+	for _, name := range mapKeys(files) {
+		if err := write(filepath.Join(out, name), files[name]); err != nil {
+			return err
+		}
 	}
+	return nil
 }
